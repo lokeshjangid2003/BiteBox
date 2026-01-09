@@ -76,6 +76,17 @@ const createRestaurant = async (req, res) => {
     const { name, description, address, phone, imageUrl } = req.body;
     const ownerId = req.user.id;
 
+    // Check if user already has a restaurant (one restaurant per user)
+    const existingRestaurant = await Restaurant.findOne({
+      where: { ownerId }
+    });
+
+    if (existingRestaurant) {
+      return res.status(400).json({ 
+        error: 'You already have a restaurant. Each user can only create one restaurant.' 
+      });
+    }
+
     const restaurant = await Restaurant.create({
       name,
       description,

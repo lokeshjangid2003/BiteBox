@@ -6,9 +6,20 @@ const notificationSchema = new mongoose.Schema({
     required: true,
     index: true
   },
+  recipientId: {
+    type: String,
+    required: false,
+    index: true
+  },
+  restaurantId: {
+    type: String,
+    required: false,
+    index: true
+  },
   orderId: {
     type: String,
-    required: true
+    required: true,
+    index: true
   },
   type: {
     type: String,

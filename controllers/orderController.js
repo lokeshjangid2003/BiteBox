@@ -110,11 +110,13 @@ const createOrder = async (req, res) => {
       ]
     });
 
-    // Create notification for restaurant owner
+    // Create notification for restaurant owner with proper scoping
     const restaurantOwner = await User.findByPk(restaurant.ownerId);
     if (restaurantOwner) {
       await Notification.create({
         userId: restaurantOwner.id,
+        recipientId: restaurantOwner.id, // Restaurant owner receives this
+        restaurantId: restaurantId, // CRITICAL: Scope to specific restaurant
         orderId: order.id,
         type: 'ORDER_PLACED',
         title: 'New Order Received',
@@ -122,17 +124,19 @@ const createOrder = async (req, res) => {
       });
     }
 
-    // Emit Socket.io event for real-time update
+    // Emit Socket.io event for real-time update - RESTAURANT-SCOPED
     const io = req.app.get('io');
     if (io) {
       // Emit to order-specific room
       io.to(`order:${order.id}`).emit('order:update', completeOrder);
       
-      // Emit to user-specific room
+      // Emit to user-specific room (customer)
       io.to(`user:${userId}`).emit('order:update', completeOrder);
       
-      // Emit to restaurant owner
-      io.to(`user:${restaurant.ownerId}`).emit('order:update', completeOrder);
+      // CRITICAL: Emit ONLY to the specific restaurant room
+      // This ensures ONLY Restaurant A receives the notification, NOT B, C, etc.
+      io.to(`restaurant:${restaurantId}`).emit('order:update', completeOrder);
+      console.log(`New order #${order.id.substring(0, 8)} emitted to restaurant:${restaurantId} only`);
     }
 
     res.status(201).json(completeOrder);
@@ -176,6 +180,7 @@ const getUserOrders = async (req, res) => {
 };
 
 // Get restaurant orders (RESTAURANT role only)
+// CRITICAL: Only returns orders for restaurants owned by the logged-in user
 const getRestaurantOrders = async (req, res) => {
   try {
     const userId = req.user.id;
@@ -191,7 +196,8 @@ const getRestaurantOrders = async (req, res) => {
 
     const restaurantIds = userRestaurants.map(r => r.id);
 
-    // Get all orders for these restaurants
+    // CRITICAL: Get orders ONLY for restaurants owned by this user
+    // This ensures Restaurant A only sees orders for Restaurant A
     const orders = await Order.findAll({
       where: {
         restaurantId: {
@@ -345,16 +351,7 @@ const assignOrderToRider = async (req, res) => {
       status: 'PICKED_BY_RIDER'
     });
 
-    // Create notification
-    await Notification.create({
-      userId: order.userId,
-      orderId: order.id,
-      type: 'ORDER_PICKED',
-      title: 'Order Picked Up',
-      message: `Your order #${order.id.substring(0, 8)} has been picked up by a rider`
-    });
-
-    // Fetch updated order
+    // Fetch updated order with restaurant info
     const updatedOrder = await Order.findByPk(id, {
       include: [
         {
@@ -365,7 +362,7 @@ const assignOrderToRider = async (req, res) => {
         {
           model: Restaurant,
           as: 'restaurant',
-          attributes: ['id', 'name', 'address', 'phone', 'imageUrl']
+          attributes: ['id', 'name', 'address', 'phone', 'imageUrl', 'ownerId']
         },
         {
           model: User,
@@ -384,12 +381,29 @@ const assignOrderToRider = async (req, res) => {
       ]
     });
 
-    // Emit Socket.io event
+    // Create notification with proper scoping
+    await Notification.create({
+      userId: order.userId,
+      recipientId: order.userId, // Customer receives this notification
+      restaurantId: order.restaurantId, // Scope to specific restaurant
+      orderId: order.id,
+      type: 'ORDER_PICKED',
+      title: 'Order Picked Up',
+      message: `Your order #${order.id.substring(0, 8)} has been picked up by a rider`
+    });
+
+    // Emit Socket.io event - RESTAURANT-SCOPED
     const io = req.app.get('io');
     if (io) {
       io.to(`order:${order.id}`).emit('order:update', updatedOrder);
-      io.to(`user:${order.userId}`).emit('order:update', updatedOrder);
-      io.to(`user:${userId}`).emit('order:update', updatedOrder);
+      io.to(`user:${order.userId}`).emit('order:update', updatedOrder); // Customer
+      io.to(`user:${userId}`).emit('order:update', updatedOrder); // Rider
+      
+      // CRITICAL: Emit ONLY to the specific restaurant room
+      if (updatedOrder.restaurantId) {
+        io.to(`restaurant:${updatedOrder.restaurantId}`).emit('order:update', updatedOrder);
+        console.log(`Order assignment emitted to restaurant:${updatedOrder.restaurantId} only`);
+      }
     }
 
     res.json(updatedOrder);
@@ -572,18 +586,7 @@ const updateOrderStatus = async (req, res) => {
     // Update order
     await order.update({ status });
 
-    // Create notification
-    if (notificationType) {
-      await Notification.create({
-        userId: order.userId,
-        orderId: order.id,
-        type: notificationType,
-        title: notificationTitle,
-        message: notificationMessage
-      });
-    }
-
-    // Fetch updated order
+    // Fetch updated order with restaurant info
     const updatedOrder = await Order.findByPk(id, {
       include: [
         {
@@ -594,7 +597,7 @@ const updateOrderStatus = async (req, res) => {
         {
           model: Restaurant,
           as: 'restaurant',
-          attributes: ['id', 'name', 'address', 'phone']
+          attributes: ['id', 'name', 'address', 'phone', 'ownerId']
         },
         {
           model: User,
@@ -614,19 +617,39 @@ const updateOrderStatus = async (req, res) => {
       ]
     });
 
-    // Emit Socket.io event for real-time update
+    // Create notification with proper scoping
+    if (notificationType) {
+      const notificationData = {
+        userId: order.userId,
+        recipientId: order.userId, // Customer receives status updates
+        orderId: order.id,
+        type: notificationType,
+        title: notificationTitle,
+        message: notificationMessage
+      };
+
+      // If restaurant-related notification, add restaurantId
+      if (updatedOrder.restaurantId) {
+        notificationData.restaurantId = updatedOrder.restaurantId;
+      }
+
+      await Notification.create(notificationData);
+    }
+
+    // Emit Socket.io event for real-time update - RESTAURANT-SCOPED
     const io = req.app.get('io');
     if (io) {
       // Emit to order-specific room
       io.to(`order:${order.id}`).emit('order:update', updatedOrder);
       
-      // Emit to user-specific room
+      // Emit to user-specific room (customer)
       io.to(`user:${order.userId}`).emit('order:update', updatedOrder);
       
-      // Emit to restaurant owner
-      const restaurant = await Restaurant.findByPk(order.restaurantId);
-      if (restaurant) {
-        io.to(`user:${restaurant.ownerId}`).emit('order:update', updatedOrder);
+      // CRITICAL: Emit ONLY to the specific restaurant room
+      // This ensures ONLY the restaurant that owns the order receives updates
+      if (updatedOrder.restaurantId) {
+        io.to(`restaurant:${updatedOrder.restaurantId}`).emit('order:update', updatedOrder);
+        console.log(`Order status update emitted to restaurant:${updatedOrder.restaurantId} only`);
       }
       
       // Emit to rider if assigned
@@ -634,7 +657,7 @@ const updateOrderStatus = async (req, res) => {
         io.to(`user:${updatedOrder.riderId}`).emit('order:update', updatedOrder);
       }
       
-      // If order is READY, emit to all riders
+      // If order is READY, emit to all riders (for available deliveries)
       if (updatedOrder.status === 'READY' && !updatedOrder.riderId) {
         io.to('riders').emit('order:update', updatedOrder);
       }
